@@ -44,7 +44,7 @@ class Instance:
         self.n = int(header["DIMENSION"])
         self.m = int(header["NUMBER OF ITEMS"])
         self.capacity = float(header["CAPACITY OF KNAPSACK"])
-        self.vmin = float(header["MIN SPEED"])
+        self.vmin = float(header["MIN SPEED"])(1/inst.vmax)
         self.vmax = float(header["MAX SPEED"])
         self.R = float(header["RENTING RATIO"])
         self.nu = (self.vmax - self.vmin) / self.capacity
@@ -152,7 +152,6 @@ def pack(inst, tour, legs=None, theta=1.0):
             picked[added] = False
             W -= inst.weight[added].sum()
             chunk //= 2
-
     return picked, best
 
 # Chaotic packing evaluator that forces solutions within budget by randomly switching more and more of the binary array off until valid
@@ -183,8 +182,38 @@ def best_packing(inst, tour, thetas=(1.0,)):
             picked, val = pack(inst, t, legs, th)
             if val > best[2]:
                 best = (t, picked, val)
-
     return best
+
+# Based on the formula defined by "improving efficiency of heuristics for the large scale traveling thief problem"
+def TTP_Centric_Pack(inst, tour):
+    legs = leg_lengths(inst, tour)
+    etip = pack_idx(inst, 1, tour, legs)
+    legs_to_end = np.cumsum(legs[::-1])[::-1]
+    pass
+
+# Pack based on three criteria
+def pack_idx(inst, idx, tour, city_dists):
+    itemcity = inst.item_city[idx]
+    # get the position of the item's city in the tour
+    item_city_dist = city_dists[itemcity]
+    # empty tour increased time
+    etit = item_city_dist * ((1/(inst.vmax-(inst.nu*inst.weight[idx])))-(1/inst.vmax))
+
+    # worst-case increased time
+    wcit = (lambda W: item_city_dist * (
+        (1/(inst.vmax-(inst.nu*(W + inst.weight[idx]))))-
+        (1/(inst.vmax-(inst.nu*inst.weight[idx])))
+        ))
+
+    # expected increased time given a total weight
+    eittl = (lambda l, W: 1-(l/np.sum(legs))*W)
+
+    
+
+
+    return False
+    
+def 
 
 def bitflip(inst, tour, picked, value, deadline):
     """Local search: flip each item in random order, keep the flip if it improves the objective.
@@ -257,7 +286,7 @@ class MA_TTP:
         paths = self.generate_paths(inst, pop_size, type="nn", pseed=seed)
 
         # random packs are too problematic, we need a legitimate packer for the first set of algorithms in order to get started
-        packs, scores = self.generate_packs(inst, paths, pop_size, type="purposeful", burn=True)
+        packs, scores = self.generate_packs(inst, paths, pop_size, type="purposeful", burn=False)
         
         self.dtype = [('paths', paths.dtype, (inst.n,)), ('packs', packs.dtype, (inst.m,)), ('score', np.float64, (1,)), ]
         init_gen = np.empty(pop_size, dtype=self.dtype)
@@ -410,12 +439,12 @@ class MA_TTP:
 
     # Implementation of Memetic Algorithm solver seen in "On investigation of interdependence between sub-problems of the Travelling Thief Problem"
     def solve_TTP(self, generation, offspring=None, p_localsearch=0.05, p_mutate = 0.01, ls_max=1000, depth=50):
-        if offspring:
-            # very different strategy, making a whole new batch to fight local optima
-            new_generation = np.empty(offspring, dtype=self.dtype)
-        else:
-            offspring = self.pop_size
-            new_generation = generation #np.empty(offspring, dtype=self.dtype)
+        # if offspring:
+        #     # very different strategy, making a whole new batch to fight local optima
+        #     # new_generation = np.empty(offspring, dtype=self.dtype)
+        # else:
+        offspring = offspring if offspring else self.pop_size
+        new_generation = generation #np.empty(offspring, dtype=self.dtype)
         
         for i in range(offspring):
             Y = []
@@ -624,14 +653,14 @@ def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
     inst = Instance(path)
 
     # attempt at the MA method
-    greenttp = MA_TTP(inst, pop_size=100)
+    greenttp = MA_TTP(inst, pop_size=30)
     
     it = 0
     current_gen = greenttp.generations[0]
     # iterate the MA method
     while time.time() < deadline - 0.2 * time_limit:
         it += 1
-        current_gen = greenttp.solve_TTP(current_gen)
+        current_gen = greenttp.solve_TTP(current_gen, offspring=180, p_localsearch=0.2, depth=500)
         print(current_gen[0]["score"][0])
 
     # the pruned generation from solve_TTP is sorted by the top scores by default.
@@ -657,5 +686,5 @@ if __name__ == "__main__":
     # solve(args.instance, args.time, args.seed)
     # solve("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 600, 0)
 
-    solve_MA("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 60, 0)
+    solve_MA("src/joeblems/a280_n279_bounded-strongly-corr_01.ttp", 180, 0)
 
