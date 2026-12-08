@@ -3,9 +3,13 @@ import os
 import math
 import random
 import time
-
 import numpy as np
 import scipy.spatial as cKDTree
+
+#for LKH
+import subprocess
+import tempfile
+from pathlib import Path
 
 class Instance:
     """Reads an instance of the TTP file and gets all variables
@@ -67,7 +71,7 @@ def leg_lengths(inst, tour):
     """
     return inst.dist(tour, np.roll(tour, -1))
 
-def evaluate(inst, tour, picked, legs=None):
+def evaluate(inst, tour, picked, legs=None, generous=False, penalise=True):
     """profit - R * time. `picked` is a boolean array over items.
     Returns -inf if the knapsack is over capacity.
     """
@@ -76,11 +80,23 @@ def evaluate(inst, tour, picked, legs=None):
     idx = np.flatnonzero(picked)
     city_w = np.bincount(inst.item_city[idx], weights=inst.weight[idx], minlength=inst.n)
     w_along = np.cumsum(city_w[tour]) #weight along the tour, at each city
-    if w_along[-1] > inst.capacity:
+    # Sometimes, especially for initial generation, we don't want to totally exclude invalid solutions
+    # While exceeding capacity should obviously be discouraged, the current objective function penalises this itself, so it will weed out excess by nature.
+    if w_along[-1] > inst.capacity and not generous:
+        multiplier = w_along[-1]
         return -math.inf
-    t = np.sum(legs / (inst.vmax - inst.nu * w_along))
-    return inst.profit[idx].sum() - inst.R * t
 
+    # classical weight penalty value
+    w = max(w_along[-1]-inst.capacity, 0)
+    penalty = 0.95**w
+    t = np.sum(legs / (inst.vmax - inst.nu * w_along))
+    score = inst.profit[idx].sum() - inst.R * t
+    if penalise:
+        return score*penalty
+    else:
+        return score
+
+# Generic greedy packing function.
 def pack(inst, tour, legs=None, theta=1.0):
     """Score items by profit^theta / (weight^theta * distance still to carry),
     add them in that order in chunks, halving the chunk when a chunk makes the
@@ -99,6 +115,7 @@ def pack(inst, tour, legs=None, theta=1.0):
     order = np.argsort(-score)
 
     picked = np.zeros(inst.m, dtype=bool)
+    # true problem is evaluated in this step.
     best = evaluate(inst, tour, picked, legs)
     W = 0.0
     i = 0
@@ -114,6 +131,7 @@ def pack(inst, tour, legs=None, theta=1.0):
         if not added:
             break
         picked[added] = True
+        # this is also the true problem evaluator, hmm.
         val = evaluate(inst, tour, picked, legs)
         if val > best:
             best, i = val, j
@@ -132,6 +150,7 @@ def best_packing(inst, tour, thetas=(1.0,)):
     for t in (tour, rev):
         legs = leg_lengths(inst, t)
         for th in thetas:
+            # this is where the packing is done.
             picked, val = pack(inst, t, legs, th)
             if val > best[2]:
                 best = (t, picked, val)
@@ -177,7 +196,7 @@ class ACO:
     def build_tour(self):
         inst, n = self.inst, self.inst.n
         visited = np.zeros(n , dtype=bool)
-        tour = np.empty(n, dtype=int)
+        tour = np.empty(n, dtype=np.uint16)
         cur = 0
         tour[0], visited[0] = 0, True
         for step in range(1, n):
@@ -201,6 +220,203 @@ class ACO:
         self.tau[b, a] += self.rho * self.tau_max
         np.clip(self.tau, self.tau_min, self.tau_max, out=self.tau)
 
+class MA_TTP:
+    def __init__(self, inst, pop_size = 100, seed=0):
+        self.rng = np.random.default_rng(seed)
+
+        # initial array of paths, however many there are
+        paths = np.tile(np.arange(inst.n, dtype=np.uint32), (pop_size, 1))
+        random_paths = self.rng.permuted(paths, axis=1)
+        random_packs = self.rng.integers(0, 2, size=(pop_size, inst.m), dtype=np.uint8)
+        
+        self.dtype = [('paths', random_paths.dtype, (inst.n,)), ('packs', random_packs.dtype, (inst.m,)), ('score', np.float64, (1,)), ]
+        init_gen = np.empty(pop_size, dtype=self.dtype)
+        init_gen['paths'] = random_paths
+        init_gen['packs'] = random_packs
+        random_scores = np.empty([pop_size, 1])
+        for idx in range(len(random_paths)):
+            score = evaluate(inst, random_paths[idx], random_packs[idx], generous=True)
+            random_scores[idx] = score
+        init_gen['score'] = random_scores
+        
+        self.inst = inst
+
+        # the generations that the MA will be using
+        self.generations = []
+        self.pop_size = pop_size
+        self.generations.append(init_gen)
+
+    # ordered crossover is for the tours
+    def ordered_crossover(self, x1, x2):
+        # number of cities
+        len = self.inst.n        
+        cut1 = self.rng.integers(0, len)
+        cut2 = self.rng.integers(0, len)
+        # ordering the two randoms selected
+        cut1, cut2 = (cut1, cut2) if cut1<cut2 else (cut2, cut1)
+        child = np.empty(len, dtype=x1.dtype)
+        from_x1 = x1[cut1:cut2]
+        child[cut1:cut2] = from_x1
+        # which cities literally didn't make the cut. returns an ordered list of cities from x2
+        leftover = x2[~np.isin(x2, from_x1, assume_unique=True)]
+
+        # all points before the insertion points are replaced with uncut points from x2
+        child[:cut1] = leftover[:cut1]
+        # all points after the insertion points are replaced with the remaining uncut points from x2
+        child[cut2:] = leftover[cut1:]
+        return child
+
+    # onepoint crossover is for the items
+    def onepoint_crossover(self, x1, x2):
+        # number of sacks
+        len = self.inst.m
+        cut = self.rng.integers(1, len)
+        child = np.empty(len, dtype=x1.dtype)
+        # first and second parts are x1 and x2 split by the cut point
+        child[:cut] = x1[:cut]
+        child[cut:] = x2[cut:]
+
+        return child
+
+    def twoopt_crossover(self, x):
+        # number of cities
+        len = self.inst.n   
+        cut1 = self.rng.integers(0, len)
+        cut2 = self.rng.integers(0, len)
+        if cut2==cut1:
+            cut2+=1
+        # ordering the two randoms selected
+        cut1, cut2 = (cut1, cut2) if cut1<cut2 else (cut2, cut1)
+
+        child = np.empty(len, dtype=x.dtype)
+        child[:cut1] = x[:cut1]
+        child[cut1:cut2] = np.flip(x[cut1:cut2])
+        child[cut2:] = x[cut2:]
+        return child
+
+    # The reference strategy performs 2-opt for all possible combinations and takes the max.
+    # Since in some cases we've got more than 30k cities, we'll have to be a little less exhaustive in most cases.
+    # x1 in this case is the tour, x2 is the sack, as is necessary for computing the true solution values
+    def repeat_twoopt(self, x1, x2, rep_num):
+        len = self.inst.n
+        strategies = np.empty((rep_num, len), dtype=x1.dtype)
+        results = np.empty([rep_num, 1])
+        for i in range(rep_num):
+            # each run should be uniquely random
+            opt_tour = self.twoopt_crossover(x1)
+            # finally, we're checking the true score
+            result = evaluate(self.inst, opt_tour, x2, generous=True)
+            strategies[i] = opt_tour
+            results[i] = result
+        # sort results by the best
+        sort = np.argsort(results)[::-1]
+        # returns the number one best strategy
+        return strategies[sort][0][0], results[sort][0][0][0]
+
+    # sadly bflip is also very expensive to perform exhaustively, so we've got the same issue. In order to allow for decent flippage, we'll flip a random range of bits equal to a percentage of the total.
+    def repeat_bflip(self, x1, x2, rep_num, flip_p):
+        len = self.inst.m
+        strategies = np.empty((rep_num, len), dtype=x2.dtype)
+        results = np.empty([rep_num, 1])
+        for i in range(rep_num):
+            flip_mask = self.rng.random(len) < flip_p
+            flip_pack = x2^flip_mask
+            result = evaluate(self.inst, x1, flip_pack, generous=True)
+            strategies[i] = flip_pack
+            results[i] = result
+        
+        # sort results by the best
+        sort = np.argsort(results)[::-1]
+        # returns the number one best strategy
+        return strategies[sort][0][0], results[sort][0][0][0]
+
+    def check_unique(self, generation,tour,pack):
+        path_matches = np.where(np.all(generation['paths'] == tour, axis=1))[0]
+        for idx in path_matches:
+            if np.array_equal(generation['packs'][idx], pack):
+                return False
+        return True
+
+    # Implementation of Memetic Algorithm solver seen in "On investigation of interdependence between sub-problems of the Travelling Thief Problem"
+    def solve_TTP(self, generation, offspring=None, p_localsearch=0.05, ls_max=100, depth=50):
+        offspring = offspring if offspring else self.pop_size
+
+        new_generation = generation #np.empty(offspring, dtype=self.dtype)
+        for i in range(offspring):
+            Y = []
+            # replacement is false, so both parents are guaranteed to be totally different
+            p_idx = self.rng.choice(len(generation), size=2,replace=False)
+            # each parent is a pair of two arrays, [0] is the permutation of the tour, [1] is picks of the knapsack
+            p1 = generation[p_idx[0]]
+            p2 = generation[p_idx[1]]
+
+            # two child elements created for the tsp and kp parts of the solution
+            newTour = self.ordered_crossover(p1[0], p2[0])
+            newPack = self.onepoint_crossover(p1[1], p2[1])
+            newScore = None
+            # check that the new item isn't already represented by the population
+            # odds of this are extraordinarily small with larger datasets
+            # at this point, we know the new solution is worth adding to our generations set.
+            if self.check_unique(generation,newTour,newPack):
+                newScore = evaluate(self.inst, newTour, newPack, generous=True)
+                Y = [newTour, newPack, newScore]
+            
+            r = self.rng.random()
+            # if the random chance meets threshold for localsearch, which is computationally intensive and greedy, so we only want to do it sometimes for exploitation.
+            if r < p_localsearch:
+                lsTour = newTour
+                lsPack = newPack
+                lsScore = newScore if newScore else evaluate(self.inst, lsTour, lsPack)        
+                # reference goes on forever until no more improvement. possible to do, but potentially just going to waste a lot of time, so we've got a hard limit of attempts, even if the attempts continue to incrementally
+                # improve     
+                for i in range(ls_max):
+                    optTour, optScore = self.repeat_twoopt(lsTour, lsPack, depth)
+                    flipPack, flipScore = self.repeat_bflip(lsTour, lsPack, depth, 0.05)
+                    # TODO: add EX operator as well, potentially. Probably not practical on the very large problems, as again we'd be swapping just SO many solutions.
+                    # we don't need to do too much here since we've only got two operators in the local searcher
+                    # basically, if the best 2-opt outscores the best bitflip, then we use that one, and vice-versa.
+                    if optScore>flipScore:
+                        nTour = optTour
+                        nPack = lsPack
+                        nScore = optScore
+                    else:
+                        nTour = lsTour
+                        nPack = flipPack
+                        nScore = flipScore
+                    # there's definitely a tidier way to do this but it's 4am.
+                    if nScore > lsScore:
+                        lsTour = nTour
+                        lsPack = nPack
+                        lsScore = nScore
+                    else:
+                        # Our new item is the freshly local-searched version of the parent tour.
+                        Y = [lsTour, lsPack, lsScore]
+                        # loop terminates if we don't see any actual improvement
+                        # In the reference implementation, the loop genuinely goes on forever until it stops improving
+                        # in order to allow for efficiency over big problems, this is limited to a set threshold
+                        # the break may be worth using exclusively
+                        break
+            # If Y wasn't a duplicate
+            if Y:
+                struct_Y = np.array([(Y[0], Y[1], Y[2])], dtype=self.dtype)
+                np.append(new_generation, struct_Y, axis=0)
+        scores = np.asarray(new_generation['score']).ravel() # [score[0] for score in new_generation["score"]]
+        top_n_idx = np.argpartition(scores, -self.pop_size)[-self.pop_size:]
+        top_n_idx = top_n_idx[np.argsort(scores[top_n_idx])[::-1]]
+        # we want our generation to remain the same size, so we check the scores for all of our chromosomes so far and take the top n strategies.
+        # n being the population size, so we maintain the same pop
+        pruned_generation = new_generation[top_n_idx]
+
+        
+        return pruned_generation
+        
+            
+
+
+
+
+
+
 def write_solution(inst, tour, picked, algname, start_time):
     fname = f"{inst.path}.{algname}.{int(start_time * 1000)}"
     with open(fname, "w") as f:
@@ -221,6 +437,52 @@ def nearest_neighbour_tour(inst):
         tour.append(cur)
     return np.array(tour)
 
+
+def lkh_tour(inst, runs = 10, lkh_bin = "LKH-3.0.15/LKH"):
+    """tour using an lkh solver which should provide a pretty strong starting tour."""
+    coords = inst.coords
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        tsp_file = tmp / "problem.tsp"
+        par_file = tmp / "problem.par"
+        out_file = tmp / "tour.out"
+
+        with tsp_file.open("w") as f:
+            f.write(f"NAME: tsp\nTYPE: TSP\nDIMENSION: {len(coords)}\n")
+            f.write("EDGE_WEIGHT_TYPE: EXACT_2D\nNODE_COORD_SECTION\n")
+            for i, (x, y) in enumerate(coords, start=1):
+                f.write(f"{i} {x} {y}\n")
+            f.write("EOF\n")
+
+        with par_file.open("w") as f:
+            f.write(f"PROBLEM_FILE = {tsp_file}\n")
+            f.write(f"OUTPUT_TOUR_FILE = {out_file}\n")
+            f.write(f"RUNS = {runs}\n")
+
+        # Run LKH executable
+        try:
+            subprocess.run([lkh_bin, str(par_file)], check=True, stdout=subprocess.DEVNULL)
+        except subprocess.CalledProcessError as e:
+            print("Return code:", e.returncode)
+            print("STDOUT:\n", e.stdout.decode() if e.stdout else "")
+            print("STDERR:\n", e.stderr.decode() if e.stderr else "")
+
+        # 4. Parse TOUR_SECTION from output file
+        tour = []
+        in_tour = False
+        for line in out_file.read_text().splitlines():
+            line = line.strip()
+            if line == "TOUR_SECTION":
+                in_tour = True
+                continue
+            if in_tour:
+                node = int(line)
+                if node == -1:
+                    break
+                tour.append(node - 1)  # Convert 1-indexed to 0-indexed
+        return tour
+
+
 def solve(path, time_limit=600, seed=0, algname="ACOTTP"):
     """Solves a TTP instance using Ant Colony Optimization and local search.
     """
@@ -232,17 +494,24 @@ def solve(path, time_limit=600, seed=0, algname="ACOTTP"):
     inst = Instance(path)
     aco = ACO(inst)
 
-    best_tour, best_picked, best_val = best_packing(inst, nearest_neighbour_tour(inst))
-    print(f"nearest neighbour start: {best_val:.1f}")
+    best_tour, best_picked, best_val = best_packing(inst, lkh_tour(inst))
+    print(f"lkh start: {best_val:.1f}")
 
     it = 0
+
     while time.time() < deadline - 0.2 * time_limit:
         it += 1
         it_best = (None, None, -math.inf)
+
+        # this is where i can meaningfully change. right now, aco optimises only for solving the TSP, and then we just perform a greedy packing based on whatever the aco attempted
+        # instead, how about aco produces a number of tours, then a GA is initialised with each of those tours and the basic packing as the parameters?
+        # it feels like it might be tidier overall to just straight up plug in a memetic algorithm instead.
         for _ in range(aco.n_ants):
+            # so we do the packing for every single ant
             sol = best_packing(inst, aco.build_tour())
             if sol[2] > it_best[2]:
                 it_best = sol
+        # if a tour generated by the aco beats the current best, then we print that tour and its success.
         if it_best[2] > best_val:
             best_tour, best_picked, best_val = it_best
             print(f"iter {it:4d}  new best {best_val:.1f}  "
@@ -250,6 +519,8 @@ def solve(path, time_limit=600, seed=0, algname="ACOTTP"):
         # deposit the best tour of this iteration every 5 iterations, otherwise deposit the best tour overall
         aco.deposit(best_tour if it % 5 == 0 else it_best[0])
 
+    # the final result comes from a collection of arbitrary packing thetas which flatly influence the greedy packing 
+    # (if they multiply both sides of the formula surely they do nothing? wait, no, distance is unscaled so higher theta reduces the influence of distance compared to weight when packing)
     t, p, v = best_packing(inst, best_tour, thetas=(0.5, 1.0, 2.0, 4.0))
     if v > best_val:
         best_tour, best_picked, best_val = t, p, v
@@ -258,12 +529,49 @@ def solve(path, time_limit=600, seed=0, algname="ACOTTP"):
     print("written to", write_solution(inst, best_tour, best_picked, algname, start))
     return best_tour, best_picked, best_val
 
+
+def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
+    """Solves a TTP instance using a Memetic Algorithm and local search.
+    """
+    start = time.time()
+    deadline = start + time_limit - 15
+    random.seed(seed)
+    np.random.seed(seed)
+
+    inst = Instance(path)
+
+    # attempt at the MA method
+    greenttp = MA_TTP(inst)
+    
+    it = 0
+    current_gen = greenttp.generations[0]
+    # iterate the MA method
+    while time.time() < deadline - 0.2 * time_limit:
+        it += 1
+        current_gen = greenttp.solve_TTP(current_gen)
+
+    # the pruned generation from solve_TTP is sorted by the top scores by default.
+    best = current_gen[0]
+    best_tour = best["paths"]
+    best_pack = best["packs"]
+    best_score = best["score"][0]
+    
+    print(f"final: {best_score:.1f}  ({it} iterations, {time.time() - start:.0f}s)")
+    print("written to", write_solution(inst, best_tour, best_pack, algname, start))
+    return best_tour, best_pack, best_score
+    
+
+    
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("instance")
     ap.add_argument("--time", type=float, default=600, help="seconds")
     ap.add_argument("--seed", type=int, default=0)
-    args = ap.parse_args()
-    solve(args.instance, args.time, args.seed)
+    # args = ap.parse_args()
+    # solve(args.instance, args.time, args.seed)
+    # solve("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 600, 0)
 
+    solve_MA("src/joeblems/a280_n279_bounded-strongly-corr_01.ttp", 60, 0)
 

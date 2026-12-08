@@ -1,0 +1,31 @@
+LKH-3 PARAMETERS - ADDENDUM (modified version based on LKH-3.0.14)
+
+Entries to be added to LKH-3_PARAMETERS.pdf, in alphabetical order.
+
+
+EXCLUDE_FIXED_CANDIDATES = { YES | NO }
+Specifies whether fixed edges are excluded when the candidate edges of a node
+are counted. If YES, a node with k fixed edges may have up to
+MAX_CANDIDATES + k candidate edges, so that fixed edges (for example, the
+node-twin edges of the 2-node transformation used for asymmetric and many
+constrained problems) do not take up candidate slots. Applies to all candidate
+set types ALPHA, NEAREST-NEIGHBOR, POPMUSIC and QUADRANT.
+Default: NO.
+
+RECOMBINATION = { IPT | GPX2 | CLARIST } [ PENALTY | COST ]
+Specifies the recombination method used for merging tours: Iterative Partial
+Transcription (IPT), Generalized Partition Crossover 2 (GPX2), or Clarist's
+recombination (CLARIST). The optional second keyword specifies how candidate
+tour segments are compared for problems with a penalty function: PENALTY
+compares (penalty, cost) lexicographically, COST compares cost only.
+Default: IPT (with COST for IPT and GPX2, PENALTY for CLARIST).
+
+
+Changed entries
+
+MAX_CANDIDATES = <integer> { SYMMETRIC }
+Add: If EXCLUDE_FIXED_CANDIDATES = YES, fixed edges are not counted.
+
+MTSP_MIN_SIZE = <integer>
+Add: If MTSP_MIN_SIZE = 0, the number of salesmen may be greater than or
+equal to the number of nodes (surplus salesmen get empty routes).
