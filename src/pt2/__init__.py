@@ -71,7 +71,8 @@ def leg_lengths(inst, tour):
     """
     return inst.dist(tour, np.roll(tour, -1))
 
-def evaluate(inst, tour, picked, legs=None, generous=False, penalise=True):
+def evaluate(inst, tour, picked, legs=None, generous=False, penalise=False):
+    generous=False
     """profit - R * time. `picked` is a boolean array over items.
     Returns -inf if the knapsack is over capacity.
     """
@@ -88,7 +89,7 @@ def evaluate(inst, tour, picked, legs=None, generous=False, penalise=True):
 
     # classical weight penalty value
     w = max(w_along[-1]-inst.capacity, 0)
-    penalty = 0.95**w
+    penalty = 0.99**w
     t = np.sum(legs / (inst.vmax - inst.nu * w_along))
     score = inst.profit[idx].sum() - inst.R * t
     if penalise:
@@ -227,12 +228,19 @@ class MA_TTP:
         # initial array of paths, however many there are
         paths = np.tile(np.arange(inst.n, dtype=np.uint32), (pop_size, 1))
         random_paths = self.rng.permuted(paths, axis=1)
+        # random packs are too problematic, we need a legitimate packer for the first set of algorithms in order to get started
         random_packs = self.rng.integers(0, 2, size=(pop_size, inst.m), dtype=np.uint8)
+        purposeful_pack = np.empty((pop_size, inst.m), dtype=np.uint8)
+        for t in range(pop_size-1):
+            pa, score = pack(inst, random_paths[t])
+            purposeful_pack[t] = pa
+
+        
         
         self.dtype = [('paths', random_paths.dtype, (inst.n,)), ('packs', random_packs.dtype, (inst.m,)), ('score', np.float64, (1,)), ]
         init_gen = np.empty(pop_size, dtype=self.dtype)
         init_gen['paths'] = random_paths
-        init_gen['packs'] = random_packs
+        init_gen['packs'] = purposeful_pack
         random_scores = np.empty([pop_size, 1])
         for idx in range(len(random_paths)):
             score = evaluate(inst, random_paths[idx], random_packs[idx], generous=True)
@@ -409,13 +417,6 @@ class MA_TTP:
 
         
         return pruned_generation
-        
-            
-
-
-
-
-
 
 def write_solution(inst, tour, picked, algname, start_time):
     fname = f"{inst.path}.{algname}.{int(start_time * 1000)}"
@@ -549,6 +550,7 @@ def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
     while time.time() < deadline - 0.2 * time_limit:
         it += 1
         current_gen = greenttp.solve_TTP(current_gen)
+        print(current_gen[0]["score"][0])
 
     # the pruned generation from solve_TTP is sorted by the top scores by default.
     best = current_gen[0]
@@ -573,5 +575,5 @@ if __name__ == "__main__":
     # solve(args.instance, args.time, args.seed)
     # solve("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 600, 0)
 
-    solve_MA("src/joeblems/a280_n279_bounded-strongly-corr_01.ttp", 60, 0)
+    solve_MA("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 60, 0)
 
