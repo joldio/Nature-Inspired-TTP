@@ -72,7 +72,7 @@ def leg_lengths(inst, tour):
     return inst.dist(tour, np.roll(tour, -1))
 
 def evaluate(inst, tour, picked, legs=None, generous=False, penalise=False):
-    generous=False
+    penalise = True
     """profit - R * time. `picked` is a boolean array over items.
     Returns -inf if the knapsack is over capacity.
     """
@@ -81,21 +81,33 @@ def evaluate(inst, tour, picked, legs=None, generous=False, penalise=False):
     idx = np.flatnonzero(picked)
     city_w = np.bincount(inst.item_city[idx], weights=inst.weight[idx], minlength=inst.n)
     w_along = np.cumsum(city_w[tour]) #weight along the tour, at each city
+    
     # Sometimes, especially for initial generation, we don't want to totally exclude invalid solutions
     # While exceeding capacity should obviously be discouraged, the current objective function penalises this itself, so it will weed out excess by nature.
-    if w_along[-1] > inst.capacity and not generous:
-        multiplier = w_along[-1]
-        return -math.inf
+    excess = np.maximum(0, np.max(w_along) - inst.capacity)
+    if excess > 0:
+        # return -math.inf
+        return -1e9 - excess * 1e6
 
     # classical weight penalty value
     w = max(w_along[-1]-inst.capacity, 0)
-    penalty = 0.99**w
+    penalty = 0.9**w
     t = np.sum(legs / (inst.vmax - inst.nu * w_along))
-    score = inst.profit[idx].sum() - inst.R * t
-    if penalise:
-        return score*penalty
-    else:
-        return score
+
+    profit = inst.profit[idx].sum()
+    score = profit - inst.R * t
+    return score
+# Cut of evaluate, just for identifying invalid packs
+def validate(inst, tour, picked, legs=None):
+    if legs is None:
+        legs = leg_lengths(inst, tour)  
+    idx = np.flatnonzero(picked)
+    city_w = np.bincount(inst.item_city[idx], weights=inst.weight[idx], minlength=inst.n)
+    w_along = np.cumsum(city_w[tour]) #weight along the tour, at each city
+    excess = np.maximum(0, np.max(w_along) - inst.capacity)
+    if excess > 0:
+        return False
+    return True
 
 # Generic greedy packing function.
 def pack(inst, tour, legs=None, theta=1.0):
@@ -143,6 +155,22 @@ def pack(inst, tour, legs=None, theta=1.0):
 
     return picked, best
 
+# Chaotic packing evaluator that forces solutions within budget by randomly switching more and more of the binary array off until valid
+def burn_pack(inst, tour, pack, rng, legs = None):
+    len = inst.m
+    if legs is None:
+        legs = leg_lengths(inst, tour)
+    valid = validate(inst, tour, pack, legs)
+    burned_bag = pack
+    burn_p = 0.01
+    while not valid:
+        b_mask = rng.random(len) < burn_p
+        # eliminate...
+        burned_bag[b_mask] = 0
+        burn_p += 0.01
+        valid = validate(inst, tour, burned_bag, legs)
+    return burned_bag
+    
 def best_packing(inst, tour, thetas=(1.0,)):
     """Try the tour in both directions (and several thetas); keep the best.
     """
@@ -226,34 +254,69 @@ class MA_TTP:
         self.rng = np.random.default_rng(seed)
 
         # initial array of paths, however many there are
-        paths = np.tile(np.arange(inst.n, dtype=np.uint32), (pop_size, 1))
-        random_paths = self.rng.permuted(paths, axis=1)
-        # random packs are too problematic, we need a legitimate packer for the first set of algorithms in order to get started
-        random_packs = self.rng.integers(0, 2, size=(pop_size, inst.m), dtype=np.uint8)
-        purposeful_pack = np.empty((pop_size, inst.m), dtype=np.uint8)
-        for t in range(pop_size-1):
-            pa, score = pack(inst, random_paths[t])
-            purposeful_pack[t] = pa
+        paths = self.generate_paths(inst, pop_size, type="nn", pseed=seed)
 
+        # random packs are too problematic, we need a legitimate packer for the first set of algorithms in order to get started
+        packs, scores = self.generate_packs(inst, paths, pop_size, type="purposeful", burn=True)
         
-        
-        self.dtype = [('paths', random_paths.dtype, (inst.n,)), ('packs', random_packs.dtype, (inst.m,)), ('score', np.float64, (1,)), ]
+        self.dtype = [('paths', paths.dtype, (inst.n,)), ('packs', packs.dtype, (inst.m,)), ('score', np.float64, (1,)), ]
         init_gen = np.empty(pop_size, dtype=self.dtype)
-        init_gen['paths'] = random_paths
-        init_gen['packs'] = purposeful_pack
-        random_scores = np.empty([pop_size, 1])
-        for idx in range(len(random_paths)):
-            score = evaluate(inst, random_paths[idx], random_packs[idx], generous=True)
-            random_scores[idx] = score
-        init_gen['score'] = random_scores
+        init_gen['paths'] = paths
+        init_gen['packs'] = packs
+        init_gen['score'] = scores
         
         self.inst = inst
-
         # the generations that the MA will be using
         self.generations = []
         self.pop_size = pop_size
         self.generations.append(init_gen)
 
+    def generate_packs(self, inst, paths, pop_size, type="random", burn=False):
+        if type=="random":
+            random_packs = self.rng.integers(0, 2, size=(pop_size, inst.m), dtype=np.uint8)
+            random_scores = np.empty([pop_size, 1])
+            for idx in range(len(paths)):
+                if burn:
+                    burned_pack = burn_pack(inst, paths[idx], random_packs[idx], self.rng)
+                    random_packs[idx] = burned_pack
+                score = evaluate(inst, paths[idx], random_packs[idx], generous=True)
+                random_scores[idx] = score
+
+            return random_packs, random_scores
+        if type=="purposeful":
+            purposeful_pack = np.empty((pop_size, inst.m), dtype=np.uint8)
+            purposeful_scores = np.empty([pop_size, 1])
+            for idx in range(len(paths)):
+                pa, score = pack(inst, paths[idx])
+                purposeful_pack[idx] = pa
+                purposeful_scores[idx] = score
+                if burn:
+                    burned_pack = burn_pack(inst, paths[idx], purposeful_pack[idx], self.rng)
+                    purposeful_pack[idx] = burned_pack
+                    purposeful_scores[idx] = evaluate(inst, paths[idx], purposeful_pack[idx], generous=True)
+            return purposeful_pack, purposeful_scores
+
+    def generate_paths(self, inst, pop_size, type="random", pseed=0):
+        # very fast, very bad paths.
+        if type=="random":
+            paths = np.tile(np.arange(inst.n, dtype=np.uint32), (pop_size, 1))
+            random_paths = self.rng.permuted(paths, axis=1)
+            return random_paths
+        # great paths from the lkh solver. VERY computationally-intensive compared to alternatives
+        if type=="lkh":
+            paths = np.empty((pop_size, inst.n), dtype=np.uint32)
+            for i in range(pop_size):
+                tour = lkh_tour(inst, seed=i+pseed)
+                paths[i] = tour
+                print("done lkh")
+            return paths
+        if type=="nn":
+            paths = np.empty((pop_size, inst.n), dtype=np.uint32)
+            for i in range(pop_size):
+                tour = nearest_neighbour_tour(inst, rng=self.rng)
+                paths[i] = tour
+            return paths
+        
     # ordered crossover is for the tours
     def ordered_crossover(self, x1, x2):
         # number of cities
@@ -346,10 +409,14 @@ class MA_TTP:
         return True
 
     # Implementation of Memetic Algorithm solver seen in "On investigation of interdependence between sub-problems of the Travelling Thief Problem"
-    def solve_TTP(self, generation, offspring=None, p_localsearch=0.05, ls_max=100, depth=50):
-        offspring = offspring if offspring else self.pop_size
-
-        new_generation = generation #np.empty(offspring, dtype=self.dtype)
+    def solve_TTP(self, generation, offspring=None, p_localsearch=0.05, p_mutate = 0.01, ls_max=1000, depth=50):
+        if offspring:
+            # very different strategy, making a whole new batch to fight local optima
+            new_generation = np.empty(offspring, dtype=self.dtype)
+        else:
+            offspring = self.pop_size
+            new_generation = generation #np.empty(offspring, dtype=self.dtype)
+        
         for i in range(offspring):
             Y = []
             # replacement is false, so both parents are guaranteed to be totally different
@@ -362,6 +429,15 @@ class MA_TTP:
             newTour = self.ordered_crossover(p1[0], p2[0])
             newPack = self.onepoint_crossover(p1[1], p2[1])
             newScore = None
+            # we want to do some light mutation to keep things diverse
+            r = self.rng.random()
+            if r < p_mutate:
+                # Adjusts the new tour using 2-opt, not caring if it's directly better than existing
+                newTour = self.twoopt_crossover(newTour)
+                # adjusts the new pack using bitflip, same reasoning
+                flip_mask = self.rng.random(self.inst.m) < 0.001
+                newPack ^= flip_mask
+
             # check that the new item isn't already represented by the population
             # odds of this are extraordinarily small with larger datasets
             # at this point, we know the new solution is worth adding to our generations set.
@@ -407,6 +483,7 @@ class MA_TTP:
             # If Y wasn't a duplicate
             if Y:
                 struct_Y = np.array([(Y[0], Y[1], Y[2])], dtype=self.dtype)
+                # new_generation[i] = struct_Y TODO: FIX OFFSPRING GENERATIONER
                 np.append(new_generation, struct_Y, axis=0)
         scores = np.asarray(new_generation['score']).ravel() # [score[0] for score in new_generation["score"]]
         top_n_idx = np.argpartition(scores, -self.pop_size)[-self.pop_size:]
@@ -425,7 +502,7 @@ def write_solution(inst, tour, picked, algname, start_time):
         f.write("[" + ",".join(str(i + 1) for i in np.flatnonzero(picked)) + "]\n")
     return fname
 
-def nearest_neighbour_tour(inst):
+def nearest_neighbour_tour(inst, rng=None):
     """simple nearest neighbour heuristic to get a starting tour
     """
     visited = np.zeros(inst.n, dtype=bool)
@@ -433,13 +510,16 @@ def nearest_neighbour_tour(inst):
     visited[0] = True
     for _ in range(inst.n -1):
         rest = np.flatnonzero(~visited)
-        cur = rest[np.argmin(inst.dist(cur, rest))]
+        if rng:
+            cur = rest[np.argmin(inst.dist(cur, rest)* rng.uniform(0.9, 1.1, size=rest.shape))]
+        else:
+            cur = rest[np.argmin(inst.dist(cur, rest))]
         visited[cur] = True
         tour.append(cur)
-    return np.array(tour)
+    return np.array(tour, dtype=np.uint32)
 
 
-def lkh_tour(inst, runs = 10, lkh_bin = "LKH-3.0.15/LKH"):
+def lkh_tour(inst, runs = 1, lkh_bin = "LKH-3.0.15/LKH", seed=0, max_trials = 50):
     """tour using an lkh solver which should provide a pretty strong starting tour."""
     coords = inst.coords
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -459,7 +539,9 @@ def lkh_tour(inst, runs = 10, lkh_bin = "LKH-3.0.15/LKH"):
             f.write(f"PROBLEM_FILE = {tsp_file}\n")
             f.write(f"OUTPUT_TOUR_FILE = {out_file}\n")
             f.write(f"RUNS = {runs}\n")
-
+            f.write(f"SEED = {seed}\n")
+            f.write(f"MAX_TRIALS = {max_trials}\n")
+            
         # Run LKH executable
         try:
             subprocess.run([lkh_bin, str(par_file)], check=True, stdout=subprocess.DEVNULL)
@@ -542,7 +624,7 @@ def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
     inst = Instance(path)
 
     # attempt at the MA method
-    greenttp = MA_TTP(inst)
+    greenttp = MA_TTP(inst, pop_size=100)
     
     it = 0
     current_gen = greenttp.generations[0]
